@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "arg.h"
 #include "common.h"
 #include "log.h"
@@ -106,6 +108,7 @@ int main(int argc, char ** argv) {
     }
 
     params.embedding = true;
+    const bool jina_pipe = std::getenv("JINA_SELECT_OUTPUTS") != nullptr;
 
     // get max number of sequences per batch
     const int n_seq_max = llama_max_parallel_sequences();
@@ -116,7 +119,7 @@ int main(int argc, char ** argv) {
     if (params.n_parallel == 1) {
         LOG_INF("%s: n_parallel == 1 -> unified KV cache is enabled\n", __func__);
         params.kv_unified = true;
-        params.n_parallel = n_seq_max;
+        params.n_parallel = jina_pipe ? 1 : n_seq_max;
     }
 
     // utilize the full context
@@ -165,6 +168,63 @@ int main(int argc, char ** argv) {
     {
         LOG_INF("\n");
         LOG_INF("%s\n", common_params_get_system_info(params).c_str());
+    }
+
+    // Local Jina v3.5 worker: little-endian uint32 length followed by that many token IDs.
+    if (jina_pipe) {
+        if (pooling_type != LLAMA_POOLING_TYPE_NONE || !llama_get_causal_attn(ctx)) {
+            return 4;
+        }
+        const uint32_t dim = llama_model_n_embd_out(model);
+        // With --parallel > 1 the frame starts with a sequence count.
+        uint32_t first;
+        while (fread(&first, sizeof(first), 1, stdin) == 1) {
+            const uint32_t count = params.n_parallel > 1 ? first : 1;
+            if (!count || count > (uint32_t) params.n_parallel) {
+                return 5;
+            }
+            common_batch batch(ctx);
+            std::vector<int> positions;
+            for (uint32_t seq = 0; seq < count; ++seq) {
+                uint32_t size = first;
+                if (params.n_parallel > 1 && fread(&size, sizeof(size), 1, stdin) != 1) {
+                    return 5;
+                }
+                if (!size || size > (uint32_t) n_ctx / params.n_parallel) {
+                    return 5;
+                }
+                std::vector<llama_token> ids(size);
+                if (fread(ids.data(), sizeof(llama_token), size, stdin) != size) {
+                    return 6;
+                }
+                for (uint32_t i = 0; i < size; ++i) {
+                    if (ids[i] < 0 || ids[i] >= llama_vocab_n_tokens(vocab)) {
+                        return 7;
+                    }
+                    const bool output = ids[i] == 151670 || ids[i] == 151671;
+                    if (output) {
+                        positions.push_back(batch.size());
+                    }
+                    batch.add(ids[i], i, seq, output);
+                }
+            }
+            llama_memory_clear(llama_get_memory(ctx), false);
+            if (positions.empty() || positions.size() > 2048 ||
+                    llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                return 8;
+            }
+            const uint32_t rows = positions.size();
+            fwrite(&rows, sizeof(rows), 1, stdout);
+            fwrite(&dim, sizeof(dim), 1, stdout);
+            for (int pos : positions) {
+                const float * vec = llama_get_embeddings_ith(ctx, pos);
+                if (!vec || fwrite(vec, sizeof(float), dim, stdout) != dim) {
+                    return 9;
+                }
+            }
+            fflush(stdout);
+        }
+        return 0;
     }
 
     // split the prompt into lines

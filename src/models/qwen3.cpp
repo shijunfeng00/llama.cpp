@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "models.h"
 
 void llama_model_qwen3::load_arch_hparams(llama_model_loader & ml) {
@@ -9,6 +10,17 @@ void llama_model_qwen3::load_arch_hparams(llama_model_loader & ml) {
         case 40: type = LLM_TYPE_14B; break;
         case 64: type = LLM_TYPE_32B; break;
         default: type = LLM_TYPE_UNKNOWN;
+    }
+
+    // sliding-window attention (optional - absent in standard Qwen3 GGUFs)
+    const bool found_swa = ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
+    if (found_swa && hparams.n_swa > 0) {
+        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+        load_swa_pattern(ml, 1, true);
+        // Qwen3 uses the same RoPE base on local and global layers unless explicitly overridden.
+        hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+        hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+        ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
     }
 }
 
@@ -56,6 +68,10 @@ std::unique_ptr<llm_graph_context> llama_model_qwen3::build_arch_graph(const llm
 
 llama_model_qwen3::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = build_backbone();
+
+    if (cparams.embeddings && pooling_type == LLAMA_POOLING_TYPE_NONE && std::getenv("JINA_SELECT_OUTPUTS")) {
+        return;
+    }
 
     // lm_head
     cur = build_lora_mm(model.output, cur);

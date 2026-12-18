@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -2465,7 +2466,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const int64_t n_vocab = vocab.n_tokens();
 
     // when computing embeddings, all tokens are output
-    const bool output_all   = cparams.embeddings;
+    const bool selective = cparams.causal_attn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE &&
+                           model.arch == LLM_ARCH_QWEN3 && std::getenv("JINA_SELECT_OUTPUTS") != nullptr;
+    const bool output_all   = cparams.embeddings && !selective;
     // non-causal attention needs the whole sequence in one ubatch
     const bool embd_all     = output_all || !cparams.causal_attn;
     const bool has_samplers = !sampling.samplers.empty();
